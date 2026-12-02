@@ -1,3 +1,4 @@
+
 import dns from 'node:dns';
 import express from 'express';
 import cors from 'cors';
@@ -8,9 +9,6 @@ import { aiMode } from './services/ai.js';
 import { runSeed } from './seed/runSeed.js';
 import { syncSeedCoordinates } from './seed/coords.js';
 import { ensureAdmin } from './seed/ensureAdmin.js';
-import adminRoutes from './routes/admin.js';
-
-if (config.dnsServers.length) dns.setServers(config.dnsServers);
 
 import authRoutes from './routes/auth.js';
 import buildingRoutes from './routes/buildings.js';
@@ -20,14 +18,63 @@ import eventRoutes from './routes/events.js';
 import courseRoutes from './routes/courses.js';
 import taskRoutes from './routes/tasks.js';
 import chatRoutes from './routes/chat.js';
+import adminRoutes from './routes/admin.js';
+
+if (config.dnsServers.length) {
+  dns.setServers(config.dnsServers);
+}
 
 const app = express();
 
 app.use(cors({ origin: config.clientOrigins }));
 app.use(express.json({ limit: '100kb' }));
 
+// Connect to MongoDB once per server instance
+let databaseInitialization;
+
+async function initializeDatabase() {
+  if (!databaseInitialization) {
+    databaseInitialization = (async () => {
+      await mongoose.connect(config.mongoUri);
+      console.log('MongoDB connected');
+
+      if (config.autoSeed && (await runSeed())) {
+        console.log('Sample campus data added');
+      }
+
+      if (config.autoSeed) {
+        const moved = await syncSeedCoordinates();
+        if (moved) {
+          console.log(`Updated coordinates for ${moved} buildings`);
+        }
+      }
+
+      await ensureAdmin();
+    })().catch((error) => {
+      databaseInitialization = null;
+      throw error;
+    });
+  }
+
+  return databaseInitialization;
+}
+
+// Ensure database is ready before handling requests
+app.use(async (_req, _res, next) => {
+  try {
+    await initializeDatabase();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, ai: aiMode(), db: mongoose.connection.readyState === 1 });
+  res.json({
+    ok: true,
+    ai: aiMode(),
+    db: mongoose.connection.readyState === 1
+  });
 });
 
 app.use('/api/auth', authRoutes);
@@ -40,16 +87,19 @@ app.use('/api/tasks', taskRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/admin', adminRoutes);
 
-app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
+app.use('/api', (_req, _res, next) => {
+  next(new HttpError(404, 'Not found'));
+});
 
-// eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {
   let status = err.status || 500;
   let message = err.message;
 
   if (err instanceof mongoose.Error.ValidationError) {
     status = 400;
-    message = Object.values(err.errors).map((e) => e.message).join('. ');
+    message = Object.values(err.errors)
+      .map((e) => e.message)
+      .join('. ');
   } else if (err instanceof mongoose.Error.CastError) {
     status = 400;
     message = 'Invalid value';
@@ -63,39 +113,27 @@ app.use((err, _req, res, _next) => {
 
   if (status >= 500) {
     console.error(err);
-    if (process.env.NODE_ENV === 'production') message = 'Something went wrong';
+    if (process.env.NODE_ENV === 'production') {
+      message = 'Something went wrong';
+    }
   }
+
   res.status(status).json({ error: message });
 });
 
-async function start() {
-  try {
-    await mongoose.connect(config.mongoUri);
-    console.log('MongoDB connected');
+// Export the Express app for Vercel
+export default app;
 
-    if (config.autoSeed && (await runSeed())) {
-      console.log('Database was empty - sample campus data added (login: johnson@nsuk.edu.ng / campus123)');
-    }
-
-    // Keep map pins in step with seed/data.js (skips anything an admin edited by hand)
-    if (config.autoSeed) {
-      const moved = await syncSeedCoordinates();
-      if (moved) console.log(`Map coordinates updated for ${moved} building(s) from seed/data.js`);
-    }
-
-    const admin = await ensureAdmin();
-    if (admin) {
-      console.log(`Admin account created - login: ${admin.email} / ${admin.password}`);
-      console.log('Change this password: set ADMIN_PASSWORD in server/.env before the first start next time.');
-    }
-
-    app.listen(config.port, () => {
-      console.log(`API listening on http://localhost:${config.port}  (AI mode: ${aiMode()})`);
+// Start a normal server when running locally
+if (!process.env.VERCEL) {
+  initializeDatabase()
+    .then(() => {
+      app.listen(config.port, () => {
+        console.log(`API listening on http://localhost:${config.port}`);
+      });
+    })
+    .catch((error) => {
+      console.error('Failed to start server:', error);
+      process.exit(1);
     });
-  } catch (err) {
-    console.error('Failed to start server:', err.message);
-    process.exit(1);
-  }
 }
-
-start();
